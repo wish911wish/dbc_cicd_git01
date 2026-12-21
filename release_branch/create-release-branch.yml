@@ -1,0 +1,118 @@
+# 配置先: .github/workflows/create-release-branch.yml
+#
+# stg用タグ（例: v1.2.0-stg.1）の登録を契機に、
+# .github/release-exclude.txt のディレクトリを除いた
+# release/<タグ名> ブランチを作成する。
+name: Create release branch
+
+on:
+  push:
+    tags:
+      - 'v*-stg.*'
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  create-release-branch:
+    runs-on: ubuntu-latest
+    outputs:
+      branch: ${{ steps.create.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0   # タグの所属ブランチを調べるため、全履歴を取得する
+
+      - name: タグを確認
+        run: |
+          tag="$GITHUB_REF_NAME"
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-stg\.[0-9]+$ ]]; then
+            echo "::error::タグ名は v1.2.0-stg.1 の形式にしてください: $tag"
+            exit 1
+          fi
+
+          version="${tag%-stg.*}"
+          if git show-ref --verify --quiet "refs/tags/$version"; then
+            echo "::error::$version は本番リリース済みです。次の版番号を使ってください。"
+            exit 1
+          fi
+
+          if git show-ref --verify --quiet "refs/remotes/origin/release/$tag"; then
+            echo "::error::release/$tag は作成済みです。"
+            exit 1
+          fi
+
+          # タグが staging または hotfix/* に含まれるコミットに付いているか
+          refs="$(git for-each-ref --contains HEAD --format='%(refname:short)' \
+            refs/remotes/origin/staging refs/remotes/origin/hotfix/)"
+          if [[ -z "$refs" ]]; then
+            echo "::error::タグが staging にも hotfix/* にも含まれないコミットに付いています。"
+            exit 1
+          fi
+          echo "タグを含むブランチ:"
+          echo "$refs"
+
+      - name: 特定ディレクトリを除外してリリースブランチを作成
+        id: create
+        run: |
+          tag="$GITHUB_REF_NAME"
+          branch="release/$tag"
+
+          mapfile -t dirs < <(sed -e 's/#.*//' -e 's/[[:space:]]*$//' .github/release-exclude.txt | grep -v '^$')
+          if [[ ${#dirs[@]} -eq 0 ]]; then
+            echo "::error::.github/release-exclude.txt に除外対象がありません。"
+            exit 1
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+
+          for dir in "${dirs[@]}"; do
+            # 書き間違いに気付けるよう、存在しないパスはエラーにする
+            if [[ -z "$(git ls-files -- "$dir")" ]]; then
+              echo "::error::除外対象が見つかりません: $dir"
+              exit 1
+            fi
+            git rm -r --quiet -- "$dir"
+          done
+
+          # Release-Excluded-From は check-pr.yml が除外コミットの検出に使う
+          git commit --quiet -m "Exclude non-release directories for $tag" \
+            -m "Release-Excluded-From: $tag"
+          git push origin "refs/heads/$branch"
+
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "作成したブランチ: \`$branch\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------
+  # stg環境へのデプロイ
+  # デプロイ方法に合わせて書き換え、コメントを外して使う。
+  # GITHUB_TOKEN による push は別のワークフローを起動しないため、
+  # release/** への push を契機にせず、このワークフロー内に続けて書く。
+  # 以下は Databricks のバンドルを使う場合の例。
+  # ---------------------------------------------------------------
+  # deploy-stg:
+  #   needs: create-release-branch
+  #   runs-on: ubuntu-latest
+  #   environment: stg
+  #   concurrency:
+  #     group: deploy-stg
+  #     cancel-in-progress: false
+  #   permissions:
+  #     contents: read
+  #   steps:
+  #     - uses: actions/checkout@v6
+  #       with:
+  #         ref: ${{ needs.create-release-branch.outputs.branch }}
+  #     - uses: databricks/setup-cli@main
+  #     - run: databricks bundle deploy -t stg
+  #       env:
+  #         DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+  #         DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+  #         DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
