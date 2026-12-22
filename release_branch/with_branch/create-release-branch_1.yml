@@ -1,0 +1,150 @@
+# 配置先: .github/workflows/create-release-branch.yml
+#
+# staging または hotfix/vX.Y.Z への push を契機に、
+# .github/release-exclude.txt のディレクトリを除いた
+# release/<版番号>-stg-<実行番号> ブランチを作成する。
+#
+# 版番号の決め方
+#   staging       : リポジトリ直下の VERSION ファイル（例: v1.2.0）
+#   hotfix/v1.2.1 : ブランチ名（v1.2.1）
+#
+# main は読み取るだけで、変更しない。
+name: Create release branch
+
+on:
+  push:
+    branches:
+      - staging
+      - 'hotfix/v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: create-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  create-release-branch:
+    runs-on: ubuntu-latest
+    outputs:
+      branch: ${{ steps.create.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0   # main の履歴を調べるため、全履歴を取得する
+
+      - name: 版番号を決める
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_NAME" == staging ]]; then
+            if [[ ! -f VERSION ]]; then
+              echo "::error::VERSION ファイルがありません。"
+              exit 1
+            fi
+            version="$(tr -d '[:space:]' < VERSION)"
+          elif [[ "$GITHUB_REF_NAME" =~ ^hotfix/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          else
+            echo "::error::staging か hotfix/v1.2.1 形式のブランチだけが対象です: $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版番号の形式が不正です: '$version'（v1.2.0 の形式にしてください）"
+            exit 1
+          fi
+
+          # main に取り込まれたリリースは、除外コミットの Release-Version で判定する
+          if [[ -n "$(git log origin/main --format=%h --grep="^Release-Version: ${version}$")" ]]; then
+            echo "::error::$version は本番リリース済みです。staging なら VERSION を次の版に更新してください。"
+            exit 1
+          fi
+
+          # 本番に出たコミットと同じ内容を出そうとしていないか（修正前の hotfix の push など）
+          if git log origin/main --format='%(trailers:key=Release-Source,valueonly)' \
+               | grep -qx "$(git rev-parse HEAD)"; then
+            echo "::error::このコミットは本番リリース済みです。修正をコミットしてから push してください。"
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "版番号: $version"
+
+      - name: 特定ディレクトリを除外してリリースブランチを作成
+        id: create
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          branch="release/${VERSION}-stg-${GITHUB_RUN_NUMBER}"
+          source_sha="$(git rev-parse HEAD)"
+
+          if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            echo "::error::$branch は作成済みです。デプロイだけ失敗した場合は「Re-run failed jobs」を使ってください。"
+            exit 1
+          fi
+
+          mapfile -t dirs < <(sed -e 's/#.*//' -e 's/[[:space:]]*$//' .github/release-exclude.txt | grep -v '^$')
+          if [[ ${#dirs[@]} -eq 0 ]]; then
+            echo "::error::.github/release-exclude.txt に除外対象がありません。"
+            exit 1
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+
+          for dir in "${dirs[@]}"; do
+            # 書き間違いに気付けるよう、存在しないパスはエラーにする
+            if [[ -z "$(git ls-files -- "$dir")" ]]; then
+              echo "::error::除外対象が見つかりません: $dir"
+              exit 1
+            fi
+            git rm -r --quiet -- "$dir"
+          done
+
+          # Release-Version / Release-Source はタグの代わり。
+          # 本番リリース済みの判定、hotfix の起点探し、PR のチェックで使う。
+          git commit --quiet -m "Exclude non-release directories for $branch" \
+            -m "Release-Version: $VERSION
+          Release-Source: $source_sha"
+          git push origin "refs/heads/$branch"
+
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          {
+            echo "作成したブランチ: \`$branch\`"
+            echo ""
+            echo "元のコミット: \`$source_sha\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------
+  # stg環境へのデプロイ
+  # デプロイ方法に合わせて書き換え、コメントを外して使う。
+  # GITHUB_TOKEN による push は別のワークフローを起動しないため、
+  # このワークフロー内に続けて書く。
+  # environment: stg に承認者を設定すると、承認するまでデプロイが待つ。
+  # 以下は Databricks のバンドルを使う場合の例。
+  # ---------------------------------------------------------------
+  # deploy-stg:
+  #   needs: create-release-branch
+  #   runs-on: ubuntu-latest
+  #   environment: stg
+  #   concurrency:
+  #     group: deploy-stg
+  #     cancel-in-progress: false
+  #   permissions:
+  #     contents: read
+  #   steps:
+  #     - uses: actions/checkout@v6
+  #       with:
+  #         ref: ${{ needs.create-release-branch.outputs.branch }}
+  #     - uses: databricks/setup-cli@main
+  #     - run: databricks bundle deploy -t stg
+  #       env:
+  #         DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+  #         DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+  #         DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}

@@ -1,0 +1,106 @@
+# 配置先: .github/workflows/check-pr.yml
+#
+# staging 向けPR: main や release/* の履歴が混ざっていないか確認する
+#                 （混ざると、テストコードなどが staging から消えるため）。
+# main 向けPR   : 別チームへの提案用。release/<版番号>-stg-<番号> からのPRで、
+#                 マージ後の main が stg で検証した内容と一致するか確認する。
+#                 必須にするには main のルールセットの設定が必要。
+name: Check PR
+
+on:
+  pull_request:
+    branches: [main, staging]
+    types: [opened, synchronize, reopened, edited]   # edited はマージ先の変更を拾うため
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check-staging-pr:
+    if: github.base_ref == 'staging'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: 除外コミットが混ざっていないか確認
+        run: |
+          found="$(git log --oneline --grep='^Release-Version: ' refs/remotes/origin/staging..HEAD)"
+          if [[ -n "$found" ]]; then
+            echo "::error::main または release/* の履歴が含まれています。staging または hotfix の起点から切り直してください。"
+            echo "$found"
+            exit 1
+          fi
+          echo "OK: 除外コミットは含まれていません。"
+
+  check-main-pr:
+    if: github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: リリースブランチの内容を確認
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [[ ! "$HEAD_REF" =~ ^release/(v[0-9]+\.[0-9]+\.[0-9]+)-stg-[0-9]+$ ]]; then
+            echo "::error::main へは release/v1.2.0-stg-57 形式のブランチからのみマージできます: $HEAD_REF"
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+
+          if [[ -n "$(git log refs/remotes/origin/main --format=%h --grep="^Release-Version: ${version}$")" ]]; then
+            echo "::error::$version は本番リリース済みです。"
+            exit 1
+          fi
+
+          # リリースブランチの先頭は、ワークフローが作った除外コミットのはず
+          head_version="$(git log -1 --format='%(trailers:key=Release-Version,valueonly)' HEAD)"
+          source_sha="$(git log -1 --format='%(trailers:key=Release-Source,valueonly)' HEAD)"
+          if [[ "$head_version" != "$version" || -z "$source_sha" ]]; then
+            echo "::error::先頭が除外コミットではありません。リリースブランチは直接変更しないでください。"
+            exit 1
+          fi
+
+          mapfile -t dirs < <(sed -e 's/#.*//' -e 's/[[:space:]]*$//' .github/release-exclude.txt | grep -v '^$')
+          if [[ ${#dirs[@]} -eq 0 ]]; then
+            echo "::error::.github/release-exclude.txt に除外対象がありません。"
+            exit 1
+          fi
+
+          left="$(git ls-files -- "${dirs[@]}")"
+          if [[ -n "$left" ]]; then
+            echo "::error::除外対象のファイルが残っています。"
+            echo "$left"
+            exit 1
+          fi
+
+          # 除外対象のほかに、stg に出した元のコミットとの差分がないか
+          changed="$(git diff --name-only "$source_sha" HEAD -- . "${dirs[@]/#/:(exclude)}")"
+          if [[ -n "$changed" ]]; then
+            echo "::error::元のコミット $source_sha と異なるファイルがあります。リリースブランチは直接変更しないでください。"
+            echo "$changed"
+            exit 1
+          fi
+
+          # マージ後の main が、stg で検証した内容と同じになるか
+          # （検証中に別のパッチが先に main へ入ると、ここで検出される）
+          if ! merged="$(git merge-tree --write-tree refs/remotes/origin/main HEAD)"; then
+            echo "::error::main とコンフリクトします。main にだけある変更を staging に取り込み、stg で検証し直してください。"
+            exit 1
+          fi
+          if [[ "$merged" != "$(git rev-parse 'HEAD^{tree}')" ]]; then
+            echo "::error::マージ後の main が、stg で検証した内容と一致しません。main にだけある変更を staging に取り込み、stg で検証し直してください。"
+            git diff --name-only HEAD "$merged"
+            exit 1
+          fi
+          echo "OK: マージ後の main は、$source_sha から除外対象を除いた内容と一致します。"
